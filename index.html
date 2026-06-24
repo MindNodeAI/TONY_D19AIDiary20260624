@@ -1,0 +1,1331 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI Diary 每日的心情記事</title>
+    
+    <!-- Import Maps for React ESM -->
+    <script type="importmap">
+    {
+        "imports": {
+            "react": "https://esm.sh/react@18",
+            "react-dom/client": "https://esm.sh/react-dom@18/client",
+            "react/jsx-runtime": "https://esm.sh/react@18/jsx-runtime"
+        }
+    }
+    </script>
+    
+    <!-- Babel for JSX -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <!-- Dexie.js for IndexedDB -->
+    <script src="https://unpkg.com/dexie/dist/dexie.js"></script>
+    
+    <!-- Lucide Icons (CDN) -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+
+    <!-- Google Identity Services -->
+    <script src="https://accounts.google.com/gsi/client" async defer></script>
+
+    <!-- Custom Config for Tailwind -->
+    <script>
+        tailwind.config = {
+            theme: {
+                extend: {
+                    colors: {
+                        primary: '#2563eb',
+                        secondary: '#475569',
+                    },
+                    animation: {
+                        'spin-slow': 'spin 3s linear infinite',
+                        'bounce-in': 'bounce-in 0.4s cubic-bezier(0.175, 0.885, 0.32, 1.275) forwards',
+                        'fade-in': 'fade-in 0.3s ease-out forwards',
+                    },
+                    keyframes: {
+                        'bounce-in': {
+                            '0%': { transform: 'scale(0.9)', opacity: '0' },
+                            '100%': { transform: 'scale(1)', opacity: '1' }
+                        },
+                        'fade-in': {
+                            '0%': { opacity: '0', transform: 'translateY(10px)' },
+                            '100%': { opacity: '1', transform: 'translateY(0)' }
+                        }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; background-color: #f8fafc; }
+        .markdown-body { line-height: 1.6; }
+        /* Custom Scrollbar for nicer look */
+        ::-webkit-scrollbar { width: 8px; }
+        ::-webkit-scrollbar-track { background: #f1f1f1; }
+        ::-webkit-scrollbar-thumb { background: #c1c1c1; border-radius: 4px; }
+        ::-webkit-scrollbar-thumb:hover { background: #a8a8a8; }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel" data-type="module">
+        import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+        import { createRoot } from 'react-dom/client';
+
+        // --- 1. Utilities & Services ---
+
+        function generateUUID() {
+            return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function(c) {
+                var r = Math.random() * 16 | 0, v = c == 'x' ? r : (r & 0x3 | 0x8);
+                return v.toString(16);
+            });
+        }
+
+        function kebabToPascal(str) {
+            return str.split('-')
+                .map(part => part.charAt(0).toUpperCase() + part.slice(1))
+                .join('');
+        }
+
+        // Database Definition (Dexie)
+        const db = new Dexie('AIDiaryDB');
+        db.version(3).stores({
+            entries: 'id, createdAt, mood, *tags, deleted', 
+            meta: 'key',
+            reports: 'id, generatedAt, weekStart, weekEnd'
+        });
+
+        // --- Google Drive Service ---
+        const SCOPES = 'https://www.googleapis.com/auth/drive.appdata';
+        
+        const DriveService = {
+            tokenClient: null,
+            accessToken: null,
+            tokenExpiry: null,
+            loginResolver: null,
+            userCallback: null,
+
+            init(clientId, onTokenCallback) {
+                if (!window.google) return false;
+                this.userCallback = onTokenCallback;
+                
+                this.tokenClient = google.accounts.oauth2.initTokenClient({
+                    client_id: clientId,
+                    scope: SCOPES,
+                    callback: (tokenResponse) => {
+                        if (tokenResponse.access_token) {
+                            this.accessToken = tokenResponse.access_token;
+                            this.tokenExpiry = Date.now() + (tokenResponse.expires_in * 1000) - 60000;
+                            if (this.loginResolver) {
+                                this.loginResolver(this.accessToken);
+                                this.loginResolver = null;
+                            }
+                            if (this.userCallback) this.userCallback(true);
+                        } else {
+                            if (this.userCallback) this.userCallback(false);
+                            if (this.loginResolver) {
+                                this.loginResolver(null);
+                                this.loginResolver = null;
+                            }
+                        }
+                    },
+                });
+                return true;
+            },
+
+            login() {
+                if (!this.tokenClient) throw new Error("Google API Client ID 未設定");
+                if (this.accessToken && Date.now() < this.tokenExpiry) {
+                    return Promise.resolve(this.accessToken);
+                }
+                return new Promise((resolve) => {
+                    this.loginResolver = resolve;
+                    this.tokenClient.requestAccessToken();
+                });
+            },
+
+            async getHeaders() {
+                if (!this.accessToken) throw new Error("未登入 Google Drive");
+                return {
+                    'Authorization': `Bearer ${this.accessToken}`,
+                    'Content-Type': 'application/json'
+                };
+            },
+
+            async findVaultFile() {
+                const headers = await this.getHeaders();
+                const query = "name = 'diary-vault.json' and 'appDataFolder' in parents and trashed = false";
+                const res = await fetch(`https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(query)}&spaces=appDataFolder&fields=files(id, name, createdTime)`, { headers });
+                if (!res.ok) throw new Error('Find file failed: ' + res.status);
+                const data = await res.json();
+                return data.files && data.files.length > 0 ? data.files[0] : null;
+            },
+
+            async downloadFile(fileId) {
+                const headers = await this.getHeaders();
+                const res = await fetch(`https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`, { headers });
+                return await res.json();
+            },
+
+            async createVaultFile(vaultData) {
+                const fileContent = JSON.stringify(vaultData);
+                const metadata = {
+                    name: 'diary-vault.json',
+                    parents: ['appDataFolder'],
+                    mimeType: 'application/json'
+                };
+
+                const form = new FormData();
+                form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
+                form.append('file', new Blob([fileContent], { type: 'application/json' }));
+
+                const res = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart', {
+                    method: 'POST',
+                    headers: { 'Authorization': `Bearer ${this.accessToken}` },
+                    body: form
+                });
+                return await res.json();
+            },
+
+            async updateVaultFile(fileId, vaultData) {
+                const res = await fetch(`https://www.googleapis.com/upload/drive/v3/files/${fileId}?uploadType=media`, {
+                    method: 'PATCH',
+                    headers: { 
+                        'Authorization': `Bearer ${this.accessToken}`,
+                        'Content-Type': 'application/json' 
+                    },
+                    body: JSON.stringify(vaultData)
+                });
+                return await res.json();
+            }
+        };
+
+        // --- Sync Manager ---
+        const SyncManager = {
+            isSyncing: false,
+            debounceTimer: null,
+            statusCallback: null,
+
+            setStatusCallback(cb) { this.statusCallback = cb; },
+            notify(status, msg) { if (this.statusCallback) this.statusCallback(status, msg); },
+
+            async schedulePush() {
+                const enabled = await MetaService.get('syncEnabled');
+                if (!enabled) return;
+
+                if (this.debounceTimer) clearTimeout(this.debounceTimer);
+                this.notify('waiting', '準備同步...');
+                
+                this.debounceTimer = setTimeout(() => {
+                    this.performSync(false); 
+                }, 15000); 
+            },
+
+            async performSync(forcePull = false) {
+                if (this.isSyncing) return;
+                const enabled = await MetaService.get('syncEnabled');
+                if (!enabled && !forcePull) return;
+
+                if (!forcePull && (!DriveService.accessToken || Date.now() >= DriveService.tokenExpiry)) {
+                    this.notify('error', '同步暫停：請重新連結 Google');
+                    return;
+                }
+
+                try {
+                    this.isSyncing = true;
+                    this.notify('syncing', '正在同步...');
+
+                    const token = await DriveService.login();
+                    if (!token) throw new Error("登入取消或失敗");
+
+                    const localEntries = await db.entries.toArray();
+                    const localMeta = await MetaService.getAll();
+                    const localVersion = localMeta.vaultVersion || 0;
+
+                    let remoteFile = await DriveService.findVaultFile();
+                    
+                    if (!remoteFile) {
+                        this.notify('syncing', '上傳初始資料...');
+                        const vault = {
+                            vaultVersion: localVersion,
+                            deviceId: localMeta.deviceId,
+                            updatedAt: new Date().toISOString(),
+                            entries: localEntries,
+                            meta: localMeta
+                        };
+                        await DriveService.createVaultFile(vault);
+                        this.notify('synced', '同步完成 (已建立雲端備份)');
+                    } else {
+                        const remoteVault = await DriveService.downloadFile(remoteFile.id);
+                        const remoteVersion = remoteVault.vaultVersion || 0;
+
+                        if (remoteVersion > localVersion || forcePull) {
+                            this.notify('syncing', '下載雲端更新...');
+                            await DiaryService.restoreFromVault(remoteVault);
+                            this.notify('synced', '已從雲端更新');
+                        } else if (localVersion > remoteVersion) {
+                            this.notify('syncing', '上傳變更...');
+                            const vault = {
+                                vaultVersion: localVersion,
+                                deviceId: localMeta.deviceId,
+                                updatedAt: new Date().toISOString(),
+                                entries: localEntries,
+                                meta: localMeta
+                            };
+                            await DriveService.updateVaultFile(remoteFile.id, vault);
+                            this.notify('synced', '同步完成');
+                        } else {
+                             this.notify('synced', '已是最新');
+                        }
+                    }
+
+                } catch (error) {
+                    console.error('Sync Error:', error);
+                    this.notify('error', '同步失敗: ' + (error.message || 'Unknown'));
+                } finally {
+                    this.isSyncing = false;
+                }
+            }
+        };
+
+        // --- Data Services ---
+        const DiaryService = {
+            async getEntries(filter = {}) {
+                let collection = db.entries.orderBy('createdAt').reverse();
+                collection = collection.filter(entry => !entry.deleted);
+                return await collection.toArray();
+            },
+
+            async getEntry(id) {
+                return await db.entries.get(id);
+            },
+
+            async saveEntry(entry) {
+                const now = new Date().toISOString();
+                const payload = {
+                    ...entry,
+                    id: entry.id || generateUUID(),
+                    createdAt: entry.createdAt || now,
+                    updatedAt: now,
+                    deleted: false,
+                    ai: entry.ai || { summary: null, highlights: [], nextActions: [], generatedAt: null }
+                };
+                
+                await db.transaction('rw', db.entries, db.meta, async () => {
+                    await db.entries.put(payload);
+                    await MetaService.incrementVersion(); 
+                });
+
+                SyncManager.schedulePush(); 
+                return payload;
+            },
+
+            async saveReport(report) {
+                const payload = {
+                    ...report,
+                    id: generateUUID(),
+                    generatedAt: new Date().toISOString()
+                };
+                await db.reports.add(payload);
+                return payload;
+            },
+
+            async softDeleteEntry(id) {
+                await db.transaction('rw', db.entries, db.meta, async () => {
+                    await db.entries.update(id, { deleted: true, updatedAt: new Date().toISOString() });
+                    await MetaService.incrementVersion();
+                });
+                SyncManager.schedulePush();
+            },
+
+            async saveAIResult(id, aiData) {
+                await db.transaction('rw', db.entries, db.meta, async () => {
+                    await db.entries.update(id, { 
+                        ai: { ...aiData, generatedAt: new Date().toISOString() } 
+                    });
+                    await MetaService.incrementVersion();
+                });
+                SyncManager.schedulePush();
+            },
+
+            async restoreFromVault(vaultData) {
+                 await db.transaction('rw', db.entries, db.meta, async () => {
+                    await db.entries.clear();
+                    await db.meta.clear();
+                    await db.entries.bulkAdd(vaultData.entries);
+                    for (const key in vaultData.meta) {
+                        await MetaService.set(key, vaultData.meta[key]);
+                    }
+                    await MetaService.set('vaultVersion', vaultData.vaultVersion);
+                 });
+            },
+
+            async exportBackup() {
+                const entries = await db.entries.toArray();
+                const settings = await MetaService.getAll();
+                const backup = {
+                    version: "1.0.0",
+                    exportedAt: new Date().toISOString(),
+                    entries,
+                    meta: settings
+                };
+                const blob = new Blob([JSON.stringify(backup, null, 2)], { type: "application/json" });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `diary-backup-${new Date().toISOString().slice(0,10).replace(/-/g,'')}.json`;
+                a.click();
+            },
+
+            async importBackup(jsonFile) {
+                return new Promise((resolve, reject) => {
+                    const reader = new FileReader();
+                    reader.onload = async (e) => {
+                        try {
+                            const data = JSON.parse(e.target.result);
+                            await db.transaction('rw', db.entries, db.meta, async () => {
+                                await db.entries.clear();
+                                await db.meta.clear();
+                                await db.entries.bulkAdd(data.entries);
+                                if (data.meta) {
+                                    if(data.meta.apiKey) await MetaService.set('apiKey', data.meta.apiKey);
+                                    if(data.meta.googleClientId) await MetaService.set('googleClientId', data.meta.googleClientId);
+                                    await MetaService.incrementVersion();
+                                }
+                            });
+                            resolve(true);
+                        } catch (err) {
+                            reject(err);
+                        }
+                    };
+                    reader.readAsText(jsonFile);
+                });
+            },
+
+            exportReportToWord(report) {
+                const header = `
+                    <html xmlns:o='urn:schemas-microsoft-com:office:office' 
+                          xmlns:w='urn:schemas-microsoft-com:office:word' 
+                          xmlns='http://www.w3.org/TR/REC-html40'>
+                    <head><meta charset='utf-8'><title>Weekly AI Report</title>
+                    <style>
+                        body { font-family: 'Microsoft JhengHei', sans-serif; }
+                        h1 { color: #2563eb; }
+                        h2 { color: #475569; border-bottom: 1px solid #ccc; padding-bottom: 5px; }
+                        .section { margin-bottom: 20px; }
+                        .tag { background: #eee; padding: 2px 5px; border-radius: 4px; display: inline-block; margin-right: 5px; }
+                    </style>
+                    </head><body>
+                `;
+                
+                const content = `
+                    <h1>✨ AI 洞察週報</h1>
+                    <p><strong>生成時間：</strong>${new Date().toLocaleString('zh-TW')}</p>
+                    <div class="section"><h2>本週總結</h2><p>${report.weekSummary}</p></div>
+                    <div class="section"><h2>情緒趨勢</h2><p>${report.moodTrend}</p></div>
+                    <div class="section"><h2>AI 建議</h2><p>${report.advice}</p></div>
+                    <div class="section"><h2>關鍵主題</h2><p>${report.keyThemes.map(t => `<span class="tag">#${t}</span>`).join('')}</p></div>
+                `;
+
+                const footer = "</body></html>";
+                const sourceHTML = header + content + footer;
+                const blob = new Blob(['\ufeff', sourceHTML], { type: 'application/msword' });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `Weekly_Report_${new Date().toISOString().slice(0,10)}.doc`;
+                a.click();
+            }
+        };
+
+        const MetaService = {
+            async get(key) {
+                const record = await db.meta.get(key);
+                return record ? record.value : null;
+            },
+            async set(key, value) {
+                await db.meta.put({ key, value });
+            },
+            async getAll() {
+                const all = await db.meta.toArray();
+                return all.reduce((acc, curr) => ({ ...acc, [curr.key]: curr.value }), {});
+            },
+            async incrementVersion() {
+                const current = await this.get('vaultVersion') || 0;
+                await this.set('vaultVersion', current + 1);
+                return current + 1;
+            }
+        };
+
+        // --- AIService ---
+        const AIService = {
+            async callGemini(prompt, apiKey) {
+                if (!apiKey) throw new Error("請先在設定頁面輸入 Gemini API Key");
+                
+                const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${apiKey}`;
+                
+                const response = await fetch(url, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        contents: [{ parts: [{ text: prompt }] }]
+                    })
+                });
+
+                if (!response.ok) { 
+                    const err = await response.json(); 
+                    throw new Error(err.error?.message || "AI Error"); 
+                }
+                
+                const data = await response.json();
+                const rawContent = data.candidates?.[0]?.content?.parts?.[0]?.text;
+                if (!rawContent) throw new Error("No content generated");
+                
+                return rawContent;
+            },
+
+            async generateInsights(content, apiKey) {
+                const prompt = `
+                    You are a helpful AI diary assistant. Analyze this diary entry.
+                    Return ONLY a valid JSON object. No markdown.
+                    Structure:
+                    {
+                        "summary": "30 words in Traditional Chinese",
+                        "highlights": ["Point 1", "Point 2", "Point 3"],
+                        "nextActions": ["Suggestion 1", "Suggestion 2", "Suggestion 3"]
+                    }
+                    Entry Content: ${content}
+                `;
+                const text = await this.callGemini(prompt, apiKey);
+                return JSON.parse(text.replace(/```json/g, '').replace(/```/g, '').trim());
+            },
+
+            async getWritingInspiration(currentContent, apiKey) {
+                let prompt = "";
+                if (!currentContent || currentContent.trim().length === 0) {
+                    prompt = `Provide a short, thought-provoking reflective question or a creative writing prompt for a diary entry in Traditional Chinese. Just the question, nothing else.`;
+                } else {
+                    prompt = `The user is writing a diary entry: "${currentContent}". Provide a short follow-up question or a prompt to help them reflect deeper or continue writing. Traditional Chinese. Just the question/prompt.`;
+                }
+                const text = await this.callGemini(prompt, apiKey);
+                return text.trim();
+            },
+
+            async generateTitle(content, apiKey) {
+                if (!content || content.trim().length === 0) return "";
+                const prompt = `
+                    Read the following diary entry and create a short, engaging title for it in Traditional Chinese (max 15 characters).
+                    Just return the title text, nothing else.
+                    Entry Content: "${content}"
+                `;
+                const text = await this.callGemini(prompt, apiKey);
+                return text.trim().replace(/^["「]|["」]$/g, ''); 
+            },
+
+            async getSuggestedTags(content, apiKey) {
+                const prompt = `Analyze this text: "${content}". Suggest 3 to 5 relevant short tags (keywords) in Traditional Chinese. Return ONLY a JSON array of strings, e.g., ["Work", "Happy"]. No markdown.`;
+                const text = await this.callGemini(prompt, apiKey);
+                return JSON.parse(text.replace(/```json/g, '').replace(/```/g, '').trim());
+            },
+
+            async getWeeklyAnalysis(entries, apiKey) {
+                const recentEntries = entries.slice(0, 20).map(e => `[${new Date(e.createdAt).toLocaleDateString()}] (Mood: ${e.mood}/5): ${e.content}`).join("\n---\n");
+                
+                const prompt = `
+                    Analyze these diary entries from the user.
+                    Return ONLY a valid JSON object. No markdown.
+                    Structure:
+                    {
+                        "weekSummary": "A warm, personal summary of the user's week in Traditional Chinese (approx 50 words)",
+                        "moodTrend": "A brief description of their emotional trend (e.g., 'Stable', 'Improving', 'Rollercoaster')",
+                        "keyThemes": ["Theme 1", "Theme 2", "Theme 3"],
+                        "advice": "One gentle piece of advice for next week"
+                    }
+                    Entries:
+                    ${recentEntries}
+                `;
+                const text = await this.callGemini(prompt, apiKey);
+                return JSON.parse(text.replace(/```json/g, '').replace(/```/g, '').trim());
+            }
+        };
+
+        // --- 2. Components ---
+
+        const Icon = ({ name, size = 18, className = "" }) => {
+            const containerRef = useRef(null);
+            
+            useEffect(() => {
+                const renderIcon = () => {
+                    const pascalName = kebabToPascal(name);
+                    if (window.lucide && window.lucide.icons && window.lucide.icons[pascalName]) {
+                        try {
+                            const svg = window.lucide.icons[pascalName].toSvg({ width: size, height: size, class: className });
+                            if (containerRef.current) containerRef.current.innerHTML = svg;
+                        } catch(e) {}
+                        return true;
+                    }
+                    return false;
+                };
+
+                if (!renderIcon()) {
+                    const timer = setTimeout(renderIcon, 500); 
+                    return () => clearTimeout(timer);
+                }
+            }, [name, size, className]);
+            
+            return <span ref={containerRef} style={{ display: 'inline-flex', verticalAlign: 'middle' }}></span>;
+        };
+
+        const Toast = ({ message, type, onClose }) => {
+            useEffect(() => {
+                if (!message) return;
+                const timer = setTimeout(onClose, 3000);
+                return () => clearTimeout(timer);
+            }, [message, onClose]);
+            
+            if (!message) return null;
+            const bgClass = type === 'error' ? 'bg-red-500' : (type === 'syncing' ? 'bg-blue-500' : 'bg-green-600');
+            return (
+                <div className={`fixed bottom-4 right-4 ${bgClass} text-white px-6 py-3 rounded-lg shadow-lg z-50 flex items-center gap-2 animate-bounce-in`}>
+                    {type === 'syncing' && <span className="animate-spin">⏳</span>}
+                    {message}
+                </div>
+            );
+        };
+
+        const Modal = ({ isOpen, onClose, title, children }) => {
+            if (!isOpen) return null;
+            return (
+                <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50 p-4">
+                    <div className="bg-white rounded-xl shadow-2xl max-w-lg w-full max-h-[90vh] overflow-y-auto animate-bounce-in">
+                        <div className="flex justify-between items-center p-6 border-b">
+                            <h3 className="text-xl font-bold text-gray-800">{title}</h3>
+                            <button onClick={onClose} className="text-gray-400 hover:text-gray-600"><Icon name="x" size={24}/></button>
+                        </div>
+                        <div className="p-6">
+                            {children}
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+
+        // 新增的 ConfirmDialog，用於取代原生 confirm()
+        const ConfirmDialog = ({ isOpen, message, onConfirm, onClose }) => {
+            if (!isOpen) return null;
+            return (
+                <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-[60] p-4 transition-opacity">
+                    <div className="bg-white rounded-xl shadow-2xl max-w-sm w-full p-6 animate-bounce-in">
+                        <div className="flex items-center gap-3 mb-4 text-red-600">
+                            <Icon name="alert-triangle" size={24} />
+                            <h3 className="text-lg font-bold text-gray-800">請確認</h3>
+                        </div>
+                        <p className="text-gray-600 mb-6 leading-relaxed">{message}</p>
+                        <div className="flex justify-end gap-3">
+                            <button onClick={onClose} className="px-4 py-2 text-gray-600 hover:bg-gray-100 font-medium rounded-lg transition-colors">取消</button>
+                            <button onClick={() => { onConfirm(); onClose(); }} className="px-4 py-2 bg-red-600 text-white font-medium rounded-lg hover:bg-red-700 transition-colors shadow-sm">確定</button>
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+
+        // 升級版的個人簡歷
+        const ProfileCard = () => (
+            <div className="bg-white rounded-xl shadow-sm p-6 mb-6 border border-gray-100">
+                <div className="flex flex-col items-center">
+                    <img src="https://i.postimg.cc/TPpkDFSq/TONY-lao-shi.jpg" alt="Tony Yang" className="w-24 h-24 rounded-full object-cover border-4 border-gray-100 mb-4 shadow-sm" />
+                    <h2 className="text-xl font-bold text-gray-800">TONY 楊文澤</h2>
+                    <p className="text-sm text-blue-600 font-bold mb-1">資深數位行銷科技顧問</p>
+                    <p className="text-xs text-gray-500 mb-4 text-center bg-gray-50 px-3 py-1 rounded-full border border-gray-200">生成式 AI 創作者 | 創業導師</p>
+                    
+                    <div className="w-full space-y-4 text-left">
+                        <div className="border-t pt-4">
+                            <h3 className="text-xs font-bold text-blue-600 uppercase tracking-wider mb-2 flex items-center gap-1"><Icon name="briefcase" size={14}/> 現職 Current</h3>
+                            <ul className="text-xs text-gray-600 space-y-1.5 ml-1">
+                                <li className="flex items-start gap-1.5"><span className="text-blue-400 mt-0.5">•</span> 龍華科技大學 數位行銷 兼任講師</li>
+                                <li className="flex items-start gap-1.5"><span className="text-blue-400 mt-0.5">•</span> 智策慧品牌顧問 行銷科技顧問</li>
+                                <li className="flex items-start gap-1.5"><span className="text-blue-400 mt-0.5">•</span> 企業內訓與公開班 AI 應用培訓講師</li>
+                                <li className="flex items-start gap-1.5"><span className="text-blue-400 mt-0.5">•</span> 新創基地 / 創夢市集 創業導師</li>
+                            </ul>
+                        </div>
+                        
+                        <div className="border-t pt-4">
+                            <h3 className="text-xs font-bold text-gray-500 uppercase tracking-wider mb-2 flex items-center gap-1"><Icon name="history" size={14}/> 經歷 Experience</h3>
+                            <ul className="text-xs text-gray-600 space-y-1.5 ml-1">
+                                <li className="flex items-start gap-1.5"><span className="text-gray-400 mt-0.5">•</span> 脈動心聯股份有限公司 創辦人兼CEO</li>
+                                <li className="flex items-start gap-1.5"><span className="text-gray-400 mt-0.5">•</span> 宏碁集團建碁 (AOPEN) 處長</li>
+                                <li className="flex items-start gap-1.5"><span className="text-gray-400 mt-0.5">•</span> 資策會 數位教育研究所 客座講師</li>
+                            </ul>
+                        </div>
+
+                        <div className="border-t pt-4">
+                            <h3 className="text-xs font-bold text-gray-500 uppercase tracking-wider mb-2 flex items-center gap-1"><Icon name="award" size={14}/> 專業領域 Expertise</h3>
+                            <div className="flex flex-wrap gap-1.5">
+                                <span className="text-[10px] bg-indigo-50 text-indigo-600 px-2 py-1 rounded-md border border-indigo-100">生成式 AI 應用</span>
+                                <span className="text-[10px] bg-blue-50 text-blue-600 px-2 py-1 rounded-md border border-blue-100">數位轉型 (DX)</span>
+                                <span className="text-[10px] bg-green-50 text-green-600 px-2 py-1 rounded-md border border-green-100">MarTech 策略</span>
+                                <span className="text-[10px] bg-orange-50 text-orange-600 px-2 py-1 rounded-md border border-orange-100">商業模式創新</span>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        );
+
+        const Timeline = ({ onView, onEdit, onToast, onConfirm }) => {
+            const [entries, setEntries] = useState([]);
+            const [searchTerm, setSearchTerm] = useState('');
+            const [filterMood, setFilterMood] = useState('all');
+            
+            const [showReportModal, setShowReportModal] = useState(false);
+            const [weeklyReport, setWeeklyReport] = useState(null);
+            const [isGeneratingReport, setIsGeneratingReport] = useState(false);
+            const [isSavingReport, setIsSavingReport] = useState(false);
+
+            useEffect(() => { loadEntries(); }, []);
+            const loadEntries = async () => { setEntries(await DiaryService.getEntries()); };
+
+            const filteredEntries = useMemo(() => {
+                return entries.filter(e => {
+                    const matchesSearch = (e.title || '').includes(searchTerm) || e.content.includes(searchTerm);
+                    const matchesMood = filterMood === 'all' ? true : filterMood === 'good' ? e.mood >= 4 : e.mood <= 3;
+                    return matchesSearch && matchesMood;
+                });
+            }, [entries, searchTerm, filterMood]);
+
+            const handleGenerateReport = async () => {
+                const apiKey = await MetaService.get('apiKey');
+                if (!apiKey) return onToast("請先設定 API Key", "error");
+                
+                const oneWeekAgo = new Date();
+                oneWeekAgo.setDate(oneWeekAgo.getDate() - 7);
+                const recentEntries = entries.filter(e => new Date(e.createdAt) >= oneWeekAgo);
+
+                if (recentEntries.length === 0) return onToast("最近 7 天沒有日記，無法生成週報", "error");
+
+                setIsGeneratingReport(true);
+                setShowReportModal(true);
+                try {
+                    const report = await AIService.getWeeklyAnalysis(recentEntries, apiKey);
+                    setWeeklyReport(report);
+                } catch (e) {
+                    onToast("生成失敗: " + e.message, "error");
+                    setShowReportModal(false);
+                } finally {
+                    setIsGeneratingReport(false);
+                }
+            };
+
+            const handleSaveReport = async () => {
+                if (!weeklyReport) return;
+                setIsSavingReport(true);
+                try {
+                    await DiaryService.saveReport(weeklyReport);
+                    onToast("週報已儲存至資料庫", "success");
+                } catch (e) {
+                    onToast("儲存失敗: " + e.message, "error");
+                } finally {
+                    setIsSavingReport(false);
+                }
+            };
+
+            const handleExportWord = () => {
+                if (!weeklyReport) return;
+                DiaryService.exportReportToWord(weeklyReport);
+                onToast("Word 檔下載中...", "success");
+            };
+
+            const handleDelete = async (e, entryId) => {
+                e.stopPropagation();
+                onConfirm("確定要刪除這篇日記嗎？(可透過備份檔還原)", async () => {
+                    try {
+                        await DiaryService.softDeleteEntry(entryId);
+                        onToast("日記已刪除", "success");
+                        loadEntries();
+                    } catch(err) {
+                        onToast("刪除失敗: " + err.message, "error");
+                    }
+                });
+            };
+
+            const handleEditClick = (e, entryId) => {
+                e.stopPropagation();
+                onEdit(entryId);
+            };
+
+            return (
+                <div className="space-y-6">
+                    <div className="flex justify-between items-center mb-4">
+                        <h2 className="text-2xl font-bold text-gray-800">我的日記</h2>
+                        <button 
+                            onClick={handleGenerateReport}
+                            className="bg-indigo-600 text-white px-4 py-2 rounded-lg text-sm flex items-center gap-2 hover:bg-indigo-700 transition-all shadow-md"
+                        >
+                            <Icon name="sparkles" size={16}/> 生成本週週報
+                        </button>
+                    </div>
+
+                    <div className="bg-white p-4 rounded-lg shadow-sm flex flex-wrap gap-3 items-center">
+                        <div className="relative flex-grow">
+                            <input type="text" placeholder="搜尋日記..." className="w-full pl-10 pr-4 py-2 border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500" value={searchTerm} onChange={e => setSearchTerm(e.target.value)} />
+                            <span className="absolute left-3 top-2.5 text-gray-400"><Icon name="search" size={18}/></span>
+                        </div>
+                        <select className="border p-2 rounded-lg text-sm" value={filterMood} onChange={e => setFilterMood(e.target.value)}>
+                            <option value="all">所有心情</option>
+                            <option value="good">正向 (4-5)</option>
+                            <option value="bad">需關注 (1-3)</option>
+                        </select>
+                    </div>
+                    
+                    <div className="space-y-4">
+                        {filteredEntries.map(entry => (
+                            <div key={entry.id} className="bg-white p-5 rounded-xl shadow-sm hover:shadow-md transition-shadow cursor-pointer border-l-4 border-blue-500 flex flex-col group relative" onClick={() => onView(entry.id)}>
+                                <div className="flex justify-between items-start mb-2">
+                                    <div className="text-sm text-gray-400 flex items-center gap-2">
+                                        <Icon name="calendar" size={14}/> {new Date(entry.createdAt).toLocaleString('zh-TW')}
+                                    </div>
+                                    <div className="flex items-center gap-1">{Array.from({length: entry.mood}).map((_, i) => <span key={i}>⭐</span>)}</div>
+                                </div>
+                                <h3 className="text-lg font-bold text-gray-800 mb-1">{entry.title || "無標題"}</h3>
+                                <p className="text-gray-600 mb-3 text-sm line-clamp-2 flex-grow">{entry.content}</p>
+                                
+                                <div className="flex justify-between items-end mt-2">
+                                    <div className="flex gap-2 flex-wrap">
+                                        {entry.tags && entry.tags.map(tag => <span key={tag} className="text-xs bg-blue-50 text-blue-600 px-2 py-1 rounded-full">#{tag}</span>)}
+                                    </div>
+                                    
+                                    {/* Action Buttons */}
+                                    <div className="flex gap-2">
+                                        <button 
+                                            onClick={(e) => handleEditClick(e, entry.id)}
+                                            className="flex items-center gap-1 px-3 py-1 text-xs font-bold text-blue-600 bg-blue-50 hover:bg-blue-100 rounded-full transition-colors border border-blue-200"
+                                            title="編輯"
+                                        >
+                                            <Icon name="pencil" size={14}/> 編輯
+                                        </button>
+                                        <button 
+                                            onClick={(e) => handleDelete(e, entry.id)}
+                                            className="flex items-center gap-1 px-3 py-1 text-xs font-bold text-red-600 bg-red-50 hover:bg-red-100 rounded-full transition-colors border border-red-200"
+                                            title="刪除"
+                                        >
+                                            <Icon name="trash" size={14}/> 刪除
+                                        </button>
+                                    </div>
+                                </div>
+                            </div>
+                        ))}
+                        {filteredEntries.length === 0 && <div className="text-center py-10 text-gray-400"><Icon name="inbox" size={48} className="mx-auto mb-2 opacity-50"/><p>找不到符合的日記</p></div>}
+                    </div>
+
+                    {/* Weekly Report Modal */}
+                    <Modal isOpen={showReportModal} onClose={() => setShowReportModal(false)} title="✨ 本週 AI 洞察週報">
+                        {isGeneratingReport ? (
+                            <div className="text-center py-10">
+                                <Icon name="loader-2" className="animate-spin text-indigo-600 mx-auto mb-4" size={48}/>
+                                <p className="text-gray-600">Gemini 正在分析您的日記...</p>
+                            </div>
+                        ) : weeklyReport ? (
+                            <div className="space-y-6">
+                                <div className="bg-indigo-50 p-4 rounded-lg border border-indigo-100">
+                                    <h4 className="font-bold text-indigo-900 mb-2">本週總結</h4>
+                                    <p className="text-indigo-800 text-sm leading-relaxed">{weeklyReport.weekSummary}</p>
+                                </div>
+                                <div className="grid grid-cols-2 gap-4">
+                                    <div className="bg-white border p-3 rounded-lg">
+                                        <span className="text-xs text-gray-500 uppercase font-bold">情緒趨勢</span>
+                                        <div className="text-lg font-bold text-gray-800 mt-1">{weeklyReport.moodTrend}</div>
+                                    </div>
+                                    <div className="bg-white border p-3 rounded-lg">
+                                        <span className="text-xs text-gray-500 uppercase font-bold">給您的建議</span>
+                                        <div className="text-sm text-gray-800 mt-1">{weeklyReport.advice}</div>
+                                    </div>
+                                </div>
+                                <div>
+                                    <h4 className="font-bold text-gray-700 mb-2 text-sm">關鍵主題</h4>
+                                    <div className="flex flex-wrap gap-2">
+                                        {weeklyReport.keyThemes.map((theme, i) => (
+                                            <span key={i} className="bg-gray-100 text-gray-700 px-3 py-1 rounded-full text-sm">#{theme}</span>
+                                        ))}
+                                    </div>
+                                </div>
+
+                                {/* Action Buttons */}
+                                <div className="border-t pt-4 flex gap-3">
+                                    <button 
+                                        onClick={handleSaveReport} 
+                                        disabled={isSavingReport}
+                                        className="flex-1 bg-green-600 text-white py-2 rounded-lg text-sm hover:bg-green-700 flex justify-center items-center gap-2"
+                                    >
+                                        <Icon name="save" size={16}/> {isSavingReport ? '儲存中...' : '儲存週報'}
+                                    </button>
+                                    <button 
+                                        onClick={handleExportWord} 
+                                        className="flex-1 bg-blue-600 text-white py-2 rounded-lg text-sm hover:bg-blue-700 flex justify-center items-center gap-2"
+                                    >
+                                        <Icon name="file-text" size={16}/> 下載 Word
+                                    </button>
+                                </div>
+                                <button 
+                                    onClick={() => setShowReportModal(false)}
+                                    className="w-full bg-gray-200 text-gray-700 py-2 rounded-lg text-sm hover:bg-gray-300 flex justify-center items-center gap-2"
+                                >
+                                    <Icon name="arrow-left" size={16}/> 返回首頁
+                                </button>
+                            </div>
+                        ) : null}
+                    </Modal>
+                </div>
+            );
+        };
+
+        const Editor = ({ entryId, onSave, onCancel, onToast, onConfirm }) => {
+            const [formData, setFormData] = useState({ title: '', content: '', mood: 3, tags: '' });
+            const [isSaving, setIsSaving] = useState(false);
+            const [isGettingInspiration, setIsGettingInspiration] = useState(false);
+            const [inspiration, setInspiration] = useState(null);
+            const [isSuggestingTags, setIsSuggestingTags] = useState(false);
+            const [isGeneratingTitle, setIsGeneratingTitle] = useState(false);
+
+            useEffect(() => {
+                if (entryId) DiaryService.getEntry(entryId).then(entry => { if (entry) setFormData({ ...entry, tags: entry.tags.join(', ') }); });
+            }, [entryId]);
+
+            const handleSubmit = async () => {
+                if (!formData.content.trim()) return onToast("內容不能為空", "error");
+                
+                if (!formData.title.trim()) {
+                    onToast("溫馨提醒：建議填寫標題，未來會更好搜尋喔！", "syncing");
+                    await new Promise(r => setTimeout(r, 1500));
+                }
+
+                setIsSaving(true);
+                try {
+                    const tagArray = formData.tags.split(',').map(t => t.trim()).filter(t => t);
+                    await DiaryService.saveEntry({ id: entryId, title: formData.title, content: formData.content, mood: parseInt(formData.mood), tags: tagArray });
+                    onSave();
+                } catch (error) { console.error(error); onToast("儲存失敗", "error"); } finally { setIsSaving(false); }
+            };
+
+            const handleDelete = async () => {
+                onConfirm("確定要刪除這篇日記嗎？", async () => { 
+                    await DiaryService.softDeleteEntry(entryId); 
+                    onSave(); 
+                });
+            };
+
+            const handleGetInspiration = async () => {
+                const apiKey = await MetaService.get('apiKey');
+                if (!apiKey) return onToast("請先設定 API Key", "error");
+                
+                setIsGettingInspiration(true);
+                try {
+                    const text = await AIService.getWritingInspiration(formData.content, apiKey);
+                    setInspiration(text);
+                } catch (e) {
+                    onToast("靈感生成失敗: " + e.message, "error");
+                } finally {
+                    setIsGettingInspiration(false);
+                }
+            };
+
+            const handleAutoTags = async () => {
+                if (!formData.content.trim()) return onToast("請先輸入一些日記內容", "error");
+                const apiKey = await MetaService.get('apiKey');
+                if (!apiKey) return onToast("請先設定 API Key", "error");
+
+                setIsSuggestingTags(true);
+                try {
+                    const tags = await AIService.getSuggestedTags(formData.content, apiKey);
+                    const currentTags = formData.tags ? formData.tags.split(',').map(t=>t.trim()) : [];
+                    const newTags = [...new Set([...currentTags, ...tags])].filter(t=>t);
+                    setFormData({ ...formData, tags: newTags.join(', ') });
+                } catch (e) {
+                    onToast("標籤建議失敗: " + e.message, "error");
+                } finally {
+                    setIsSuggestingTags(false);
+                }
+            };
+
+            const handleAutoTitle = async () => {
+                if (!formData.content.trim()) return onToast("請先輸入一些日記內容，AI 才能生成標題喔！", "error");
+                const apiKey = await MetaService.get('apiKey');
+                if (!apiKey) return onToast("請先設定 API Key", "error");
+
+                setIsGeneratingTitle(true);
+                try {
+                    const title = await AIService.generateTitle(formData.content, apiKey);
+                    setFormData({ ...formData, title: title });
+                } catch (e) {
+                    onToast("標題生成失敗: " + e.message, "error");
+                } finally {
+                    setIsGeneratingTitle(false);
+                }
+            };
+
+            return (
+                <div className="bg-white p-6 rounded-xl shadow-sm">
+                    <h2 className="text-2xl font-bold mb-6">{entryId ? '編輯日記' : '寫新日記'}</h2>
+                    
+                    <div className="space-y-4">
+                        <div>
+                            <label className="block text-sm font-bold text-red-600 mb-1 flex justify-between items-center">
+                                <span>標題 <span className="text-xs font-normal text-red-400 ml-1">(建議填寫以利搜尋)</span></span>
+                                <button 
+                                    onClick={handleAutoTitle} 
+                                    disabled={isGeneratingTitle}
+                                    className="text-xs text-indigo-600 hover:text-indigo-800 flex items-center gap-1 font-bold bg-indigo-50 px-2 py-1 rounded-full"
+                                >
+                                    <Icon name="wand-2" size={12}/> {isGeneratingTitle ? '生成中...' : 'AI 幫我想標題'}
+                                </button>
+                            </label>
+                            <input type="text" className="w-full border rounded-lg p-2 focus:ring-2 focus:ring-red-200 focus:border-red-400" value={formData.title} onChange={e => setFormData({...formData, title: e.target.value})} placeholder="例如：充滿挑戰的一天..."/>
+                        </div>
+                        
+                        <div><label className="block text-sm font-medium text-gray-700 mb-1">心情 (1-5)</label><input type="range" min="1" max="5" className="w-full accent-blue-600" value={formData.mood} onChange={e => setFormData({...formData, mood: e.target.value})}/></div>
+                        
+                        <div className="relative">
+                            <label className="block text-sm font-medium text-gray-700 mb-1 flex justify-between">
+                                內容 
+                                <button onClick={handleGetInspiration} disabled={isGettingInspiration} className="text-xs text-indigo-600 hover:text-indigo-800 flex items-center gap-1 font-bold">
+                                    <Icon name="lightbulb" size={14}/> {isGettingInspiration ? '思考中...' : '給我靈感'}
+                                </button>
+                            </label>
+                            
+                            {inspiration && (
+                                <div className="mb-2 bg-yellow-50 p-3 rounded-lg border border-yellow-200 text-sm text-yellow-800 flex justify-between items-start animate-bounce-in">
+                                    <div><span className="font-bold mr-1">💡 AI 建議:</span> {inspiration}</div>
+                                    <button onClick={() => setInspiration(null)} className="text-yellow-600 hover:text-yellow-800 ml-2"><Icon name="x" size={14}/></button>
+                                </div>
+                            )}
+
+                            <textarea className="w-full border rounded-lg p-3 h-48 resize-none" value={formData.content} onChange={e => setFormData({...formData, content: e.target.value})} placeholder="今天發生了什麼事？"></textarea>
+                        </div>
+                        
+                        <div>
+                            <label className="block text-sm font-medium text-gray-700 mb-1 flex justify-between">
+                                標籤
+                                <button onClick={handleAutoTags} disabled={isSuggestingTags} className="text-xs text-indigo-600 hover:text-indigo-800 flex items-center gap-1 font-bold">
+                                    <Icon name="tag" size={14}/> {isSuggestingTags ? '分析中...' : '自動標籤'}
+                                </button>
+                            </label>
+                            <input type="text" className="w-full border rounded-lg p-2" value={formData.tags} onChange={e => setFormData({...formData, tags: e.target.value})} placeholder="工作, 學習..."/>
+                        </div>
+                        
+                        <div className="flex justify-between pt-4">
+                            {entryId ? <button onClick={handleDelete} className="text-red-500 px-4 py-2 text-sm hover:bg-red-50 rounded-lg">刪除此篇</button> : <div></div>}
+                            <div className="space-x-2"><button onClick={onCancel} className="px-4 py-2 text-gray-600 hover:bg-gray-100 rounded-lg">取消</button><button onClick={handleSubmit} disabled={isSaving} className="px-6 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-50">{isSaving ? '儲存中...' : '儲存日記'}</button></div>
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+
+        const DetailView = ({ entryId, onBack, onEdit, onToast }) => {
+            const [entry, setEntry] = useState(null);
+            const [isGenerating, setIsGenerating] = useState(false);
+            const [apiKey, setApiKey] = useState(null);
+
+            useEffect(() => { loadEntry(); MetaService.get('apiKey').then(setApiKey); }, [entryId]);
+            const loadEntry = async () => setEntry(await DiaryService.getEntry(entryId));
+
+            const handleAIGen = async () => {
+                if (!apiKey) return onToast("請先至設定頁面輸入 API Key", "error");
+                setIsGenerating(true);
+                try {
+                    const result = await AIService.generateInsights(entry.content, apiKey);
+                    await DiaryService.saveAIResult(entry.id, result);
+                    await loadEntry();
+                } catch (e) { onToast("AI 生成失敗: " + e.message, "error"); } finally { setIsGenerating(false); }
+            };
+
+            if (!entry) return <div className="text-center py-10 text-gray-500">載入中...</div>;
+
+            return (
+                <div className="space-y-6 animate-fade-in">
+                    <button onClick={onBack} className="text-gray-500 flex items-center gap-1 hover:text-blue-600 mb-2"><Icon name="arrow-left" size={16}/> 返回列表</button>
+                    <div className="bg-white rounded-xl shadow-sm overflow-hidden">
+                        <div className="p-8 border-b">
+                            <div className="flex justify-between items-start mb-4">
+                                <div>
+                                    <h1 className="text-3xl font-bold text-gray-900 mb-2">{entry.title || "無標題"}</h1>
+                                    <div className="flex items-center gap-3 text-gray-500 text-sm"><span>{new Date(entry.createdAt).toLocaleString('zh-TW')}</span><span className="flex items-center gap-1">心情: {entry.mood}⭐</span></div>
+                                </div>
+                                <button onClick={() => onEdit(entry.id)} className="p-2 text-gray-400 hover:text-blue-600 bg-gray-50 rounded-lg"><Icon name="edit-3" size={20}/></button>
+                            </div>
+                            <div className="flex gap-2 mb-6">{entry.tags && entry.tags.map(tag => <span key={tag} className="text-sm bg-gray-100 text-gray-600 px-3 py-1 rounded-full">#{tag}</span>)}</div>
+                            <div className="prose max-w-none text-gray-700 whitespace-pre-wrap leading-relaxed">{entry.content}</div>
+                        </div>
+                        <div className="bg-indigo-50 p-8 border-t border-indigo-100">
+                            <div className="flex justify-between items-center mb-4">
+                                <h3 className="text-lg font-bold text-indigo-900 flex items-center gap-2"><Icon name="sparkles" className="text-indigo-600"/> AI 智能洞察</h3>
+                                <button onClick={handleAIGen} disabled={isGenerating} className="text-sm bg-white border border-indigo-200 text-indigo-700 px-4 py-2 rounded-lg hover:bg-indigo-50 shadow-sm transition-colors flex items-center gap-2">{isGenerating ? '分析中...' : (entry.ai?.summary ? '重新生成' : '生成洞察')}</button>
+                            </div>
+                            {entry.ai?.summary && (
+                                <div className="space-y-4 animate-fade-in">
+                                    <div className="bg-white p-4 rounded-lg shadow-sm"><span className="text-xs font-bold text-indigo-400 uppercase tracking-wider">摘要</span><p className="text-gray-800 mt-1">{entry.ai.summary}</p></div>
+                                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                        <div className="bg-white p-4 rounded-lg shadow-sm"><span className="text-xs font-bold text-green-600 uppercase tracking-wider">亮點</span><ul className="mt-2 space-y-1">{entry.ai.highlights.map((h, i) => <li key={i} className="text-sm text-gray-700">• {h}</li>)}</ul></div>
+                                        <div className="bg-white p-4 rounded-lg shadow-sm"><span className="text-xs font-bold text-blue-600 uppercase tracking-wider">建議</span><ul className="mt-2 space-y-1">{entry.ai.nextActions.map((n, i) => <li key={i} className="text-sm text-gray-700">→ {n}</li>)}</ul></div>
+                                    </div>
+                                </div>
+                            )}
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+
+        const Settings = ({ onToast, onConfirm }) => {
+            const [apiKey, setApiKey] = useState('');
+            const [stats, setStats] = useState({ count: 0, lastBackup: '無' });
+            
+            const [googleClientId, setGoogleClientId] = useState('');
+            const [syncEnabled, setSyncEnabled] = useState(false);
+            const [syncStatus, setSyncStatus] = useState('idle');
+            const [syncMsg, setSyncMsg] = useState('');
+            const [isAuthorized, setIsAuthorized] = useState(false);
+
+            useEffect(() => {
+                MetaService.get('apiKey').then(k => setApiKey(k || ''));
+                MetaService.get('googleClientId').then(k => setGoogleClientId(k || ''));
+                MetaService.get('syncEnabled').then(k => setSyncEnabled(!!k));
+                loadStats();
+                
+                SyncManager.setStatusCallback((status, msg) => {
+                    setSyncStatus(status);
+                    setSyncMsg(msg);
+                    if (status === 'synced') loadStats(); 
+                });
+            }, []);
+
+            useEffect(() => {
+                if (googleClientId) {
+                    DriveService.init(googleClientId, (success) => {
+                        setIsAuthorized(success);
+                        if(success) onToast('Google 帳號連結成功', 'success');
+                    });
+                }
+            }, [googleClientId, onToast]);
+
+            const loadStats = async () => {
+                const count = await db.entries.count();
+                const lastBackup = await MetaService.get('lastBackupAt');
+                setStats({ count, lastBackup: lastBackup ? new Date(lastBackup).toLocaleString() : '尚無備份' });
+            };
+
+            const saveKey = async () => { await MetaService.set('apiKey', apiKey); onToast('API Key 已儲存', 'success'); };
+            const saveClientId = async () => { await MetaService.set('googleClientId', googleClientId); onToast('Client ID 已儲存', 'success'); };
+            
+            const toggleSync = async () => {
+                const newState = !syncEnabled;
+                setSyncEnabled(newState);
+                await MetaService.set('syncEnabled', newState);
+                if (newState) SyncManager.performSync(true);
+            };
+
+            const handleConnect = () => {
+                if (!googleClientId) return onToast("請先輸入 Client ID", "error");
+                DriveService.login();
+            };
+
+            const handleBackup = async () => { await DiaryService.exportBackup(); onToast('備份檔案下載開始', 'success'); };
+            
+            const handleRestore = (e) => {
+                const file = e.target.files[0];
+                if (!file) return;
+                
+                onConfirm("警告：載入備份將會覆蓋目前所有的本機與雲端資料，確定要載入嗎？", () => {
+                    DiaryService.importBackup(file).then(() => { 
+                        onToast('資料載入成功！', 'success'); 
+                        loadStats(); 
+                        if (syncEnabled) SyncManager.performSync(true);
+                    }).catch(err => {
+                        onToast('載入失敗: ' + err.message, 'error');
+                    });
+                });
+                // Reset input
+                e.target.value = '';
+            };
+
+            return (
+                <div className="bg-white rounded-xl shadow-sm p-8 border border-gray-100">
+                    <h2 className="text-2xl font-extrabold mb-8 flex items-center gap-2 text-gray-800"><Icon name="settings" size={28} className="text-gray-500" /> 設定與資料管理</h2>
+
+                    <div className="space-y-10">
+                        {/* Google Drive Sync Section */}
+                        <section className="bg-blue-50/50 p-6 md:p-8 rounded-2xl border border-blue-100 relative overflow-hidden">
+                            <div className="absolute top-0 left-0 w-1 h-full bg-blue-500"></div>
+                            <h3 className="text-xl font-bold mb-2 text-blue-900 flex items-center gap-2"><Icon name="cloud-cog" /> 混合式儲存：本地與雲端同步</h3>
+                            <p className="text-sm text-blue-700 mb-6 leading-relaxed">您的日記預設儲存於瀏覽器本地 (Local IndexedDB)。連結 Google Drive 後，可實現無縫雙向同步，確保資料永不遺失且兼具最高隱私。</p>
+                            
+                            <div className="space-y-5 bg-white p-5 rounded-xl border border-blue-100 shadow-sm">
+                                <div>
+                                    <label className="text-xs font-bold text-gray-500 uppercase tracking-wider">1. 設定 Google Client ID</label>
+                                    <div className="flex gap-2 mt-1">
+                                        <input type="text" className="flex-grow border rounded-lg p-2.5 text-sm bg-gray-50 focus:bg-white focus:ring-2 focus:ring-blue-200 transition-colors" placeholder="請貼上您的 Google Cloud Client ID" value={googleClientId} onChange={e => setGoogleClientId(e.target.value)} />
+                                        <button onClick={saveClientId} className="bg-blue-600 text-white px-4 font-bold rounded-lg text-sm hover:bg-blue-700 transition-colors shadow-sm">儲存</button>
+                                    </div>
+                                </div>
+                                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pt-2">
+                                    <div className="flex items-center gap-3">
+                                        <button onClick={handleConnect} className={`px-5 py-2.5 rounded-xl text-sm font-bold border transition-colors shadow-sm ${isAuthorized ? 'bg-green-50 text-green-700 border-green-200' : 'bg-white text-gray-700 hover:bg-gray-50'}`}>
+                                            {isAuthorized ? '✅ Google 已連結' : '連結 Google 帳號'}
+                                        </button>
+                                        <div className="flex items-center gap-2 bg-gray-50 px-4 py-2 rounded-xl border border-gray-100">
+                                            <span className="text-sm font-bold text-gray-700">自動同步</span>
+                                            <button onClick={toggleSync} className={`w-12 h-6 rounded-full p-1 transition-colors ${syncEnabled ? 'bg-green-500' : 'bg-gray-300'}`}>
+                                                <div className={`bg-white w-4 h-4 rounded-full shadow-md transform transition-transform ${syncEnabled ? 'translate-x-6' : ''}`}></div>
+                                            </button>
+                                        </div>
+                                    </div>
+                                    <button onClick={() => SyncManager.performSync(false)} className="text-blue-600 text-sm font-bold hover:underline flex items-center gap-1 justify-end" disabled={!isAuthorized}>
+                                        <Icon name="refresh-cw" size={14}/> 立即手動同步
+                                    </button>
+                                </div>
+                                {syncStatus !== 'idle' && (
+                                    <div className={`text-sm p-3 rounded-lg flex items-center gap-2 font-medium ${syncStatus === 'error' ? 'bg-red-50 text-red-700 border border-red-100' : 'bg-blue-50 text-blue-700 border border-blue-100'}`}>
+                                        {syncStatus === 'syncing' && <Icon name="loader-2" className="animate-spin" size={16}/>}
+                                        {syncMsg}
+                                    </div>
+                                )}
+                            </div>
+                        </section>
+
+                        <section className="pb-8 border-b border-gray-100">
+                            <h3 className="text-lg font-bold mb-4 flex items-center gap-2"><Icon name="cpu" className="text-gray-500"/> AI 服務設定 (Gemini)</h3>
+                            <div className="flex gap-2">
+                                <input type="password" className="flex-grow border rounded-lg p-3 font-mono text-sm bg-gray-50 focus:bg-white focus:ring-2 focus:ring-gray-200 transition-colors" placeholder="請輸入您的 Gemini API Key" value={apiKey} onChange={e => setApiKey(e.target.value)} />
+                                <button onClick={saveKey} className="bg-gray-800 text-white px-6 font-bold rounded-lg hover:bg-gray-900 transition-colors shadow-sm">儲存</button>
+                            </div>
+                        </section>
+
+                        <section className="pb-8 border-b border-gray-100">
+                            <h3 className="text-lg font-bold mb-4 flex items-center gap-2"><Icon name="database" className="text-gray-500"/> 本機資料狀態</h3>
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                                <div className="bg-gray-50 p-5 rounded-xl border border-gray-100 flex items-center gap-4">
+                                    <div className="bg-blue-100 p-3 rounded-full text-blue-600"><Icon name="file-text" size={24}/></div>
+                                    <div>
+                                        <span className="text-gray-500 text-sm font-medium">總日記筆數</span>
+                                        <div className="text-3xl font-extrabold text-gray-800">{stats.count}</div>
+                                    </div>
+                                </div>
+                                <div className="bg-gray-50 p-5 rounded-xl border border-gray-100 flex items-center gap-4">
+                                    <div className="bg-green-100 p-3 rounded-full text-green-600"><Icon name="clock" size={24}/></div>
+                                    <div>
+                                        <span className="text-gray-500 text-sm font-medium">最近狀態更新</span>
+                                        <div className="text-lg font-bold text-gray-800 mt-1">{stats.lastBackup}</div>
+                                    </div>
+                                </div>
+                            </div>
+                        </section>
+
+                        <section>
+                            <h3 className="text-lg font-bold mb-4 flex items-center gap-2"><Icon name="hard-drive" className="text-gray-500"/> 檔案下載與載入 (實體備份)</h3>
+                            <p className="text-sm text-gray-600 mb-4 leading-relaxed">除了雲端同步，您也可以隨時將所有日記打包下載成 JSON 實體檔案，或者載入您之前下載的備份檔案。</p>
+                            <div className="flex flex-col sm:flex-row gap-4">
+                                <button onClick={handleBackup} className="flex-1 bg-indigo-600 text-white font-bold px-4 py-3.5 rounded-xl hover:bg-indigo-700 flex justify-center items-center gap-2 transition-colors shadow-sm">
+                                    <Icon name="download" size={20}/> 下載完整備份檔
+                                </button>
+                                <label className="flex-1 bg-teal-600 text-white font-bold px-4 py-3.5 rounded-xl hover:bg-teal-700 cursor-pointer flex justify-center items-center gap-2 transition-colors shadow-sm">
+                                    <Icon name="upload" size={20}/> 載入歷史備份檔
+                                    <input type="file" accept=".json" className="hidden" onChange={handleRestore} />
+                                </label>
+                            </div>
+                        </section>
+                        
+                        <div className="text-center pt-8 border-t border-gray-100">
+                            <p className="text-gray-400 text-xs font-mono">App Version: 2.5.0 (Hybrid Storage & Gemini Core)</p>
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+
+        const App = () => {
+            const [view, setView] = useState('timeline');
+            const [activeId, setActiveId] = useState(null);
+            
+            // Global Toast & Confirm States
+            const [toast, setToast] = useState(null);
+            const [confirmState, setConfirmState] = useState({ isOpen: false, message: '', onConfirm: () => {} });
+            const [syncStatus, setSyncStatus] = useState(null);
+
+            useEffect(() => {
+                MetaService.get('deviceId').then(id => {
+                    if (!id) MetaService.set('deviceId', generateUUID());
+                });
+
+                // Global Sync Listener for Toast
+                SyncManager.setStatusCallback((status, msg) => {
+                    setSyncStatus({ status, msg });
+                    if (status === 'error') showToast(msg, 'error');
+                });
+            }, []);
+
+            // Helper for Toast
+            const showToast = useCallback((msg, type = 'success') => setToast({ message: msg, type }), []);
+            
+            // Helper for Confirm Dialog
+            const showConfirm = useCallback((message, onConfirmCallback) => {
+                setConfirmState({ isOpen: true, message, onConfirm: onConfirmCallback });
+            }, []);
+            const closeConfirm = useCallback(() => setConfirmState(prev => ({ ...prev, isOpen: false })), []);
+
+            const navigate = (target, id = null) => { setView(target); setActiveId(id); window.scrollTo(0, 0); };
+
+            return (
+                <div className="min-h-screen flex flex-col bg-slate-50">
+                    <header className="bg-gray-900 text-white shadow-2xl sticky top-4 md:top-6 z-50 w-[calc(100%-2rem)] max-w-6xl mx-auto rounded-2xl border border-gray-700 overflow-hidden transition-all">
+                        <div className="px-4 sm:px-6 h-16 flex items-center justify-between">
+                            <div className="flex items-center gap-3 cursor-pointer" onClick={() => navigate('timeline')}>
+                                <img src="https://i.postimg.cc/fT2sQW09/1.png" alt="Logo" className="h-9 w-auto drop-shadow-md" />
+                                <span className="font-bold text-lg sm:text-xl text-white tracking-wide hidden sm:block">
+                                    AI Diary <span className="text-sm font-normal text-gray-400 ml-2 hidden md:inline">每日記事</span>
+                                </span>
+                            </div>
+                            <nav className="flex gap-1 sm:gap-2">
+                                <button onClick={() => navigate('timeline')} className={`p-2 sm:px-4 sm:py-2 rounded-xl flex items-center gap-2 transition-all ${view === 'timeline' ? 'bg-blue-600 text-white shadow-md' : 'text-gray-300 hover:bg-gray-800 hover:text-white'}`}><Icon name="list" size={18}/> <span className="hidden md:inline font-medium">列表</span></button>
+                                <button onClick={() => navigate('new')} className={`p-2 sm:px-4 sm:py-2 rounded-xl flex items-center gap-2 transition-all ${view === 'new' ? 'bg-blue-600 text-white shadow-md' : 'text-gray-300 hover:bg-gray-800 hover:text-white'}`}><Icon name="plus-circle" size={18}/> <span className="hidden md:inline font-medium">新增</span></button>
+                                <button onClick={() => navigate('settings')} className={`p-2 sm:px-4 sm:py-2 rounded-xl flex items-center gap-2 transition-all ${view === 'settings' ? 'bg-blue-600 text-white shadow-md' : 'text-gray-300 hover:bg-gray-800 hover:text-white'}`}><Icon name="settings" size={18}/> <span className="hidden md:inline font-medium">設定</span></button>
+                            </nav>
+                        </div>
+                        {syncStatus && syncStatus.status === 'syncing' && (
+                             <div className="bg-blue-500 text-white text-xs text-center py-1.5 font-bold tracking-widest animate-pulse">正在與 Google Drive 同步中...</div>
+                        )}
+                    </header>
+
+                    <main className="flex-grow max-w-6xl mx-auto px-4 py-8 md:py-10 w-full grid grid-cols-1 lg:grid-cols-4 gap-8">
+                        <aside className="lg:col-span-1">
+                            <ProfileCard />
+                        </aside>
+                        <section className="lg:col-span-3">
+                            {view === 'timeline' && <Timeline onView={(id) => navigate('detail', id)} onEdit={(id) => navigate('edit', id)} onToast={showToast} onConfirm={showConfirm} />}
+                            {view === 'new' && <Editor onSave={() => { showToast('新增成功'); navigate('timeline'); }} onCancel={() => navigate('timeline')} onToast={showToast} onConfirm={showConfirm} />}
+                            {view === 'edit' && <Editor entryId={activeId} onSave={() => { showToast('更新成功'); navigate('detail', activeId); }} onCancel={() => navigate('detail', activeId)} onToast={showToast} onConfirm={showConfirm} />}
+                            {view === 'detail' && <DetailView entryId={activeId} onBack={() => navigate('timeline')} onEdit={(id) => navigate('edit', id)} onToast={showToast} />}
+                            {view === 'settings' && <Settings onToast={showToast} onConfirm={showConfirm} />}
+                        </section>
+                    </main>
+
+                    <footer className="bg-gray-800 text-gray-400 py-8 text-center text-sm">
+                        <p>© 2026 TONY STUDIO. 本教材由 TONY STUDIO 楊文澤顧問設計. All Rights Reserved.</p>
+                        <p className="mt-2 text-xs text-gray-600">Secure Local-First Architecture v2.5</p>
+                    </footer>
+                    
+                    {/* Global Components */}
+                    <Toast message={toast?.message} type={toast?.type} onClose={() => setToast(null)} />
+                    <ConfirmDialog isOpen={confirmState.isOpen} message={confirmState.message} onConfirm={confirmState.onConfirm} onClose={closeConfirm} />
+                </div>
+            );
+        };
+
+        const root = createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
